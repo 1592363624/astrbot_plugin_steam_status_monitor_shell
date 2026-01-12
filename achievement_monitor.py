@@ -79,6 +79,12 @@ class AchievementMonitor:
                 try:
                     async with httpx.AsyncClient(timeout=15) as client:
                         response = await client.get(url, params=params)
+                        
+                        # 针对 403 错误，直接返回 None，让调用方处理
+                        if response.status_code == 403:
+                            print(f"获取成就数据失败: HTTP 403 (API Key 可能无效或超出限制，第{attempt+1}次, lang={lang})")
+                            return None
+                            
                         if response.status_code == 200:
                             data = response.json()
                             if "playerstats" in data and "achievements" in data["playerstats"]:
@@ -130,6 +136,12 @@ class AchievementMonitor:
                 async with httpx.AsyncClient(timeout=15) as client:
                     # 成就元数据
                     resp = await client.get(url)
+                    
+                    # 针对 403 错误，直接返回空字典，让调用方处理
+                    if resp.status_code == 403:
+                        print(f"获取成就schema失败: HTTP 403 (API Key 可能无效或超出限制，lang={try_lang})")
+                        return {}
+                        
                     if resp.status_code == 400:
                         print(f"获取成就schema失败: HTTP 400，通常为appid错误或该游戏无成就，appid={appid}，尝试降级用GetPlayerAchievements")
                         if not api_key or not steamid:
@@ -144,6 +156,12 @@ class AchievementMonitor:
                                 "l": lang2
                             }
                             resp2 = await client.get("https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/", params=params)
+                            
+                            # 针对降级请求的 403 错误
+                            if resp2.status_code == 403:
+                                print(f"降级GetPlayerAchievements失败: HTTP 403 (API Key 可能无效或超出限制，lang={lang2})")
+                                return {}
+                                
                             if resp2.status_code == 200:
                                 try:
                                     data = resp2.json()

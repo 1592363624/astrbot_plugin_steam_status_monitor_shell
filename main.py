@@ -29,7 +29,7 @@ from .superpower_util import load_abilities, get_daily_superpower  # 新增导�
     "steam_status_monitor_shell",
     "Shell",
     "Steam状态监控插件",
-    "2.2.5",
+    "2.3.0",
     "https://github.com/1592363624/astrbot_plugin_steam_status_monitor_shell"
 )
 class SteamStatusMonitorV2(Star):
@@ -144,6 +144,16 @@ class SteamStatusMonitorV2(Star):
                 logger.info(f"[SteamStatusMonitor] 已保存 notify_sessions: {self.notify_sessions}")
             except Exception as e:
                 logger.warning(f"保存 notify_sessions 失败: {e}")
+
+    def _get_next_api_key(self):
+        '''获取下一个可用的 API Key，实现轮询机制'''        
+        if not self.steam_api_keys:
+            return None
+        # 循环获取下一个 API Key
+        self._current_api_key_index = (self._current_api_key_index + 1) % len(self.steam_api_keys)
+        next_key = self.steam_api_keys[self._current_api_key_index]
+        logger.info(f"[SteamAPI] 切换到下一个 API Key，索引: {self._current_api_key_index}")
+        return next_key
 
     def _ensure_fonts(self):
         """检测插件fonts目录是否有NotoSansHans系列字体，有则复制到缓存目录并缓存路径"""
@@ -297,7 +307,19 @@ class SteamStatusMonitorV2(Star):
             self.config.pop('steam_ids', None)
             logger.info(f"已自动迁移旧 steam_ids 配置到 group_steam_ids['default']")
         # 读取配置项，提供默认值
-        self.API_KEY = self.config.get('steam_api_key', '')
+        # 处理 steam_api_key 配置，支持 list 和 string 两种类型
+        steam_api_key = self.config.get('steam_api_key', [])
+        # 如果是字符串类型，转换为列表
+        if isinstance(steam_api_key, str):
+            steam_api_key = [x.strip() for x in steam_api_key.split(',') if x.strip()]
+        # 兼容旧的 steam_api_keys 配置
+        old_steam_api_keys = self.config.get('steam_api_keys', [])
+        # 合并新旧配置，优先使用新配置
+        self.steam_api_keys = steam_api_key if steam_api_key else old_steam_api_keys
+        
+        # API Key 轮询索引
+        self._current_api_key_index = 0
+        self.API_KEY = self.steam_api_keys[0] if self.steam_api_keys else ''
         self.group_steam_ids = self.config.get('group_steam_ids', {})
         self.RETRY_TIMES = self.config.get('retry_times', 3)
         self.max_group_size = 20
@@ -454,26 +476,51 @@ class SteamStatusMonitorV2(Star):
         return cropped
 
     async def fetch_player_status(self, steam_id, retry=None):
-        '''拉取单个玩家的 Steam 状态，失败自动重试多次并指数退避'''
-        url = (
-            "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
-            f"?key={self.API_KEY}&steamids={steam_id}"
-        )
+        '''拉取单个玩家的 Steam 状态，失败自动重试多次并指数退避'''        
         delay = 1
         retry = retry if retry is not None else self.RETRY_TIMES
+        original_key_index = self._current_api_key_index
+        
         for attempt in range(retry):
             try:
+                # 添加随机延迟，避免请求过于频繁
+                random_delay = random.uniform(0.5, 1.5)  # 0.5-1.5秒随机延迟
+                await asyncio.sleep(random_delay)
+                
+                # 每次请求都使用当前的 API_KEY
+                url = (
+                    "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
+                    f"?key={self.API_KEY}&steamids={steam_id}"
+                )
+                
                 async with httpx.AsyncClient(timeout=15) as client:
                     resp = await client.get(url)
+                    
+                    # 针对 403 错误，切换 API Key
+                    if resp.status_code == 403:
+                        logger.warning(f"拉取 Steam 状态失败: HTTP 403，尝试切换 API Key (SteamID: {steam_id}, 第{attempt + 1}次重试)")
+                        next_key = self._get_next_api_key()
+                        if next_key and self._current_api_key_index != original_key_index:
+                            self.API_KEY = next_key
+                            await asyncio.sleep(delay)
+                            delay *= 2
+                            continue
+                        else:
+                            # 所有 API Key 都已尝试，或者只有一个 API Key
+                            raise Exception(f"HTTP {resp.status_code} (所有 API Key 都已尝试)")
+                    
                     if resp.status_code != 200:
                         raise Exception(f"HTTP {resp.status_code}")
+                        
                     try:
                         data = resp.json()
                     except Exception as je:
                         raise Exception(f"JSON解析失败: {je}")
+                    
                     if not data.get('response') or not data['response'].get('players') or not data['response'][
                         'players']:
                         raise Exception("响应中无玩家数据")
+                        
                     player = data['response'].get('players')[0]
                     # 返回更多字段，包括头像
                     return {
@@ -495,7 +542,9 @@ class SteamStatusMonitorV2(Star):
                 logger.warning(f"拉取 Steam 状态失败: {e} (SteamID: {steam_id}, 第{attempt + 1}次重试)")
 
             if attempt < retry - 1:
-                await asyncio.sleep(delay)
+                # 增加随机因子，避免所有请求同时重试
+                jitter = random.uniform(0.5, 1.5)
+                await asyncio.sleep(delay * jitter)
                 delay *= 2
 
         logger.error(f"SteamID {steam_id} 状态获取失败，已重试{retry}次")
@@ -889,7 +938,17 @@ class SteamStatusMonitorV2(Star):
             value = v in {"1", "true", "yes", "on", "y"}
         self.config[key] = value
         # 同步到属性
-        self.API_KEY = self.config.get('steam_api_key', '')
+        # 处理多 API Key 配置
+        steam_api_key = self.config.get('steam_api_key', [])
+        # 如果是字符串类型，转换为列表
+        if isinstance(steam_api_key, str):
+            steam_api_key = [x.strip() for x in steam_api_key.split(',') if x.strip()]
+        self.steam_api_keys = steam_api_key
+        # 更新当前使用的 API Key
+        self.API_KEY = self.steam_api_keys[0] if self.steam_api_keys else ''
+        # 重置 API Key 索引
+        self._current_api_key_index = 0
+        
         self.STEAM_IDS = self.config.get('steam_ids', [])
         self.RETRY_TIMES = self.config.get('retry_times', 3)
         self.GROUP_ID = self.config.get('notify_group_id', None)

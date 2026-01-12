@@ -1,8 +1,9 @@
 {
   "steam_api_key": {
-    "description": "Steam Web API Key",
-    "type": "string",
-    "hint": "请在 https://steamcommunity.com/dev/apikey 获取 "
+    "description": "Steam Web API Key（支持多个，用逗号分隔或直接填写列表）",
+    "type": "list",
+    "hint": "请在 https://steamcommunity.com/dev/apikey 获取，支持多个 API Key 轮询使用",
+    "default": []
   },
   "sgdb_api_key": {
     "description": "SteamGridDB API Key",
