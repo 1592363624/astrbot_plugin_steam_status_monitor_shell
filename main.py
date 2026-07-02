@@ -25,13 +25,7 @@ import traceback
 import shutil
 from .superpower_util import load_abilities, get_daily_superpower  # 新增导入
 
-@register(
-    "steam_status_monitor_shell",
-    "Shell",
-    "Steam状态监控插件",
-    "2.3.0",
-    "https://github.com/1592363624/astrbot_plugin_steam_status_monitor_shell"
-)
+
 class SteamStatusMonitorV2(Star):
     def _get_group_data_path(self, group_id, key):
         """获取分群数据文件路径"""
@@ -1457,7 +1451,11 @@ class SteamStatusMonitorV2(Star):
             next_poll[sid] = next_time
             # 轮询间隔描述
             if self.fixed_poll_interval and self.fixed_poll_interval > 0:
-                poll_level_str = f"固定{self.fixed_poll_interval//60 if self.fixed_poll_interval>=60 else self.fixed_poll_interval}秒轮询"
+                # 修复：>=60秒时显示分钟，<60秒时显示秒
+                if self.fixed_poll_interval >= 60:
+                    poll_level_str = f"固定{self.fixed_poll_interval//60}分钟轮询"
+                else:
+                    poll_level_str = f"固定{self.fixed_poll_interval}秒轮询"
             elif poll_interval == 60:
                 poll_level_str = '1分钟轮询'
             elif poll_interval == 300:
