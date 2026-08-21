@@ -122,7 +122,13 @@ class SteamApiClient:
                 continue
             status_code = response.status_code
             if status_code == 200:
-                return self._normalize_players(response.json())
+                try:
+                    return self._normalize_players(response.json())
+                except Exception:
+                    if attempt < retry_times - 1:
+                        await self.sleep(backoff * self.jitter(0.5, 1.5))
+                        backoff *= 2
+                    continue
 
             if status_code == 403:
                 rotated = self._rotate_key()
