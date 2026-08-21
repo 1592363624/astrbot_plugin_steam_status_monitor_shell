@@ -454,12 +454,7 @@ class SteamStatusMonitorV2(Star):
         self._save_persistent_data()
         if hasattr(self, '_background_tasks'):
             await self._background_tasks.cancel_all()
-        # 停止所有成就定时任务
-        achievement_tasks = list(self.achievement_poll_tasks.values())
-        for task in achievement_tasks:
-            task.cancel()
-        if achievement_tasks:
-            await asyncio.gather(*achievement_tasks, return_exceptions=True)
+        # 成就任务同样归 _background_tasks 所有；这里只清理按玩家建立的索引。
         self.achievement_poll_tasks.clear()
         self.achievement_snapshots.clear()
         if hasattr(self, '_steam_api'):
