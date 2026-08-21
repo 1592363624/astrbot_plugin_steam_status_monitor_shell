@@ -504,10 +504,17 @@ class SteamStatusMonitorV2(Star):
 
     async def fetch_player_statuses(self, steam_ids, retry=None):
         """批量拉取玩家状态，并同步当前 API Key 状态到兼容字段。"""
+        steam_ids = list(steam_ids or [])
         retry = retry if retry is not None else self.RETRY_TIMES
         statuses = await self._steam_api.fetch_player_summaries(steam_ids, retry_times=retry)
         self.API_KEY = self._steam_api.current_key
         self._current_api_key_index = self._steam_api.current_key_index
+        if steam_ids and not statuses:
+            logger.warning(
+                f"[SteamAPI] 批量状态查询返回空结果：requested={len(steam_ids)}, "
+                f"api_key_index={self._steam_api.current_key_index}。"
+                "可能原因包括 API Key 无效、持续超时、限流或 SteamID 无有效数据。"
+            )
         return statuses
 
     async def fetch_player_status(self, steam_id, retry=None):

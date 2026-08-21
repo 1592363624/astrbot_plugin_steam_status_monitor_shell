@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import unittest
 
 from steam_api import BackgroundTaskRegistry, SteamApiClient, chunked, parse_retry_after
@@ -37,6 +38,24 @@ class FlakyHttpClient(FakeHttpClient):
 
 
 class SteamApiClientTests(unittest.IsolatedAsyncioTestCase):
+    async def test_empty_ids_do_not_send_request(self):
+        http = FakeHttpClient([])
+        api = SteamApiClient(["KEY"], client=http)
+
+        result = await api.fetch_player_summaries([], retry_times=1)
+
+        self.assertEqual(result, {})
+        self.assertEqual(http.calls, [])
+
+    async def test_missing_api_key_does_not_send_request(self):
+        http = FakeHttpClient([])
+        api = SteamApiClient([], client=http)
+
+        result = await api.fetch_player_summaries(["1"], retry_times=1)
+
+        self.assertEqual(result, {})
+        self.assertEqual(http.calls, [])
+
     async def test_batch_query_deduplicates_and_maps_players(self):
         http = FakeHttpClient([
             FakeResponse(200, {"response": {"players": [
@@ -131,6 +150,15 @@ class SteamApiHelpersTests(unittest.TestCase):
         self.assertEqual(parse_retry_after("12"), 12.0)
         self.assertIsNone(parse_retry_after("not-a-delay"))
 
+        now = datetime.datetime(2024, 1, 1, 12, 0, tzinfo=datetime.timezone.utc)
+        future = now + datetime.timedelta(seconds=30)
+        past = now - datetime.timedelta(seconds=10)
+        future_header = future.strftime("%a, %d %b %Y %H:%M:%S GMT")
+        past_header = past.strftime("%a, %d %b %Y %H:%M:%S GMT")
+
+        self.assertEqual(parse_retry_after(future_header, now=now), 30.0)
+        self.assertEqual(parse_retry_after(past_header, now=now), 0.0)
+
 
 class BackgroundTaskRegistryTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_all_waits_for_tasks_and_clears_registry(self):
@@ -141,9 +169,23 @@ class BackgroundTaskRegistryTests(unittest.IsolatedAsyncioTestCase):
             started.set()
             await asyncio.sleep(60)
 
-        registry.add(asyncio.create_task(worker()))
+        task = registry.add(asyncio.create_task(worker()))
         await started.wait()
         await registry.cancel_all()
+
+        self.assertEqual(registry.tasks, [])
+        self.assertTrue(task.done())
+        self.assertTrue(task.cancelled())
+
+        await registry.cancel_all()
+        self.assertEqual(registry.tasks, [])
+
+    async def test_completed_tasks_are_removed_from_registry(self):
+        registry = BackgroundTaskRegistry()
+        task = registry.add(asyncio.create_task(asyncio.sleep(0)))
+
+        await task
+        await asyncio.sleep(0)
 
         self.assertEqual(registry.tasks, [])
 

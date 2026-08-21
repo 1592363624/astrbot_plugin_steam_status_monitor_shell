@@ -43,7 +43,14 @@ class BackgroundTaskRegistry:
 
     def add(self, task):
         self.tasks.append(task)
+        task.add_done_callback(self._discard)
         return task
+
+    def _discard(self, task):
+        try:
+            self.tasks.remove(task)
+        except ValueError:
+            pass
 
     async def cancel_all(self):
         tasks = list(self.tasks)
