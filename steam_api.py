@@ -1,12 +1,14 @@
 """Small, testable helpers for Steam Web API polling."""
 
 import asyncio
+import os
 import random
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 
 PLAYER_SUMMARIES_URL = "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
 RATE_LIMIT_STATUSES = {420, 429}
+LEGACY_POLL_COROUTINES = {"global_poll_and_log_loop", "init_poll_time_once"}
 
 
 def chunked(items, size):
@@ -60,6 +62,39 @@ class BackgroundTaskRegistry:
         if tasks:
             await asyncio.gather(*tasks, return_exceptions=True)
         self.tasks.clear()
+
+
+async def cleanup_legacy_poll_tasks(current_owner, main_file):
+    """Cancel poll coroutines left behind by an older instance of this plugin."""
+    current_task = asyncio.current_task()
+    expected_file = os.path.normcase(os.path.realpath(main_file))
+    expected_class_name = current_owner.__class__.__name__
+    stale_tasks = []
+
+    for task in asyncio.all_tasks():
+        if task is current_task or task.done():
+            continue
+        coroutine = task.get_coro()
+        code = getattr(coroutine, "cr_code", None)
+        frame = getattr(coroutine, "cr_frame", None)
+        if code is None or frame is None:
+            continue
+        if code.co_name not in LEGACY_POLL_COROUTINES:
+            continue
+        if os.path.normcase(os.path.realpath(code.co_filename)) != expected_file:
+            continue
+        owner = frame.f_locals.get("self")
+        if owner is None or owner is current_owner:
+            continue
+        if owner.__class__.__name__ != expected_class_name:
+            continue
+        stale_tasks.append(task)
+
+    for task in stale_tasks:
+        task.cancel()
+    if stale_tasks:
+        await asyncio.gather(*stale_tasks, return_exceptions=True)
+    return len(stale_tasks)
 
 
 class SteamApiClient:

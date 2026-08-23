@@ -24,7 +24,7 @@ import tempfile
 import traceback
 import shutil
 from .superpower_util import load_abilities, get_daily_superpower  # 新增导入
-from .steam_api import BackgroundTaskRegistry, SteamApiClient
+from .steam_api import BackgroundTaskRegistry, SteamApiClient, cleanup_legacy_poll_tasks
 
 
 _STATUS_OVERRIDE_UNSET = object()
@@ -363,10 +363,16 @@ class SteamStatusMonitorV2(Star):
         # --- 新增：全局日志收集与统一输出 ---
         self._last_round_logs = []  # [(group_id, logstr)]
         self._background_tasks = BackgroundTaskRegistry()
-        self._background_tasks.add(asyncio.create_task(self.global_poll_and_log_loop()))
-        self._background_tasks.add(asyncio.create_task(self.init_poll_time_once()))
+        self._background_tasks.add(asyncio.create_task(self._start_background_tasks()))
         # SGDB API Key 可在 https://www.steamgriddb.com/profile/preferences/api 获取
         self.SGDB_API_KEY = self.config.get('sgdb_api_key', '')
+
+    async def _start_background_tasks(self):
+        stale_count = await cleanup_legacy_poll_tasks(self, __file__)
+        if stale_count:
+            logger.info(f"[SteamStatusMonitor] 已清理旧实例遗留的全局轮询任务：{stale_count} 个")
+        self._background_tasks.add(asyncio.create_task(self.global_poll_and_log_loop()))
+        self._background_tasks.add(asyncio.create_task(self.init_poll_time_once()))
 
     async def init_poll_time_once(self):
         '''插件启动后10秒内进行一次全员初始化轮询，设置每个SteamID的next_poll_time，并输出一次初始日志'''
