@@ -24,6 +24,10 @@ import tempfile
 import traceback
 import shutil
 from .superpower_util import load_abilities, get_daily_superpower  # 新增导入
+from .steam_api import BackgroundTaskRegistry, SteamApiClient, cleanup_legacy_poll_tasks
+
+
+_STATUS_OVERRIDE_UNSET = object()
 
 
 class SteamStatusMonitorV2(Star):
@@ -314,6 +318,7 @@ class SteamStatusMonitorV2(Star):
         # API Key 轮询索引
         self._current_api_key_index = 0
         self.API_KEY = self.steam_api_keys[0] if self.steam_api_keys else ''
+        self._steam_api = SteamApiClient(self.steam_api_keys)
         self.group_steam_ids = self.config.get('group_steam_ids', {})
         self.RETRY_TIMES = self.config.get('retry_times', 3)
         self.max_group_size = 20
@@ -357,20 +362,33 @@ class SteamStatusMonitorV2(Star):
                     self.running_groups.add(group_id)
         # --- 新增：全局日志收集与统一输出 ---
         self._last_round_logs = []  # [(group_id, logstr)]
-        asyncio.create_task(self.global_poll_and_log_loop())
-        asyncio.create_task(self.init_poll_time_once())
+        self._background_tasks = BackgroundTaskRegistry()
+        self._background_tasks.add(asyncio.create_task(self._start_background_tasks()))
         # SGDB API Key 可在 https://www.steamgriddb.com/profile/preferences/api 获取
         self.SGDB_API_KEY = self.config.get('sgdb_api_key', '')
+
+    async def _start_background_tasks(self):
+        stale_count = await cleanup_legacy_poll_tasks(self, __file__)
+        if stale_count:
+            logger.info(f"[SteamStatusMonitor] 已清理旧实例遗留的全局轮询任务：{stale_count} 个")
+        self._background_tasks.add(asyncio.create_task(self.global_poll_and_log_loop()))
+        self._background_tasks.add(asyncio.create_task(self.init_poll_time_once()))
 
     async def init_poll_time_once(self):
         '''插件启动后10秒内进行一次全员初始化轮询，设置每个SteamID的next_poll_time，并输出一次初始日志'''
         await asyncio.sleep(10)
         all_logs = []
-        for group_id in self.group_steam_ids:
-            steam_ids = self.group_steam_ids[group_id]
+        groups = list(self.group_steam_ids.items())
+        all_sids = [sid for _, steam_ids in groups for sid in steam_ids]
+        statuses = await self.fetch_player_statuses(all_sids)
+        for group_id, steam_ids in groups:
             group_lines = []
             for sid in steam_ids:
-                msg = await self.check_status_change(group_id, single_sid=sid)
+                msg = await self.check_status_change(
+                    group_id,
+                    single_sid=sid,
+                    status_override=statuses.get(str(sid)),
+                )
                 if msg:
                     group_lines.append(msg)
             if group_lines:
@@ -388,6 +406,8 @@ class SteamStatusMonitorV2(Star):
             # 0秒：遍历所有群和SteamID，按动态间隔判断是否需要查询
             group_ids = list(self.group_steam_ids.keys())
             poll_tasks = []
+            due_by_group = {}
+            all_sids = []
             for group_id in group_ids:
                 if not self.group_monitor_enabled.get(group_id, True):
                     continue
@@ -398,9 +418,21 @@ class SteamStatusMonitorV2(Star):
                 sids_to_query = [sid for sid in steam_ids if now2 >= next_poll.get(sid, 0)]
                 if not sids_to_query:
                     continue
+                due_by_group[group_id] = sids_to_query
+                all_sids.extend(sids_to_query)
+
+            statuses = await self.fetch_player_statuses(all_sids)
+            for group_id, sids_to_query in due_by_group.items():
                 async def query_one_group(gid, sids):
                     round_msg_lines = []
-                    tasks = [self.check_status_change(gid, single_sid=sid) for sid in sids]
+                    tasks = [
+                        self.check_status_change(
+                            gid,
+                            single_sid=sid,
+                            status_override=statuses.get(str(sid)),
+                        )
+                        for sid in sids
+                    ]
                     if tasks:
                         results = await asyncio.gather(*tasks)
                         for msg in results:
@@ -426,11 +458,13 @@ class SteamStatusMonitorV2(Star):
     async def terminate(self):
         '''插件被卸载/停用时自动保存持久化数据'''
         self._save_persistent_data()
-        # 停止所有成就定时任务
-        for task in self.achievement_poll_tasks.values():
-            task.cancel()
+        if hasattr(self, '_background_tasks'):
+            await self._background_tasks.cancel_all()
+        # 成就任务同样归 _background_tasks 所有；这里只清理按玩家建立的索引。
         self.achievement_poll_tasks.clear()
         self.achievement_snapshots.clear()
+        if hasattr(self, '_steam_api'):
+            await self._steam_api.close()
 
     def crop_image_auto(self, img_path_or_bytes, bg_color=(20,26,33), threshold=25):
         """
@@ -469,80 +503,25 @@ class SteamStatusMonitorV2(Star):
         cropped = img.crop((x0, y0, x1, y1))
         return cropped
 
-    async def fetch_player_status(self, steam_id, retry=None):
-        '''拉取单个玩家的 Steam 状态，失败自动重试多次并指数退避'''        
-        delay = 1
+    async def fetch_player_statuses(self, steam_ids, retry=None):
+        """批量拉取玩家状态，并同步当前 API Key 状态到兼容字段。"""
+        steam_ids = list(steam_ids or [])
         retry = retry if retry is not None else self.RETRY_TIMES
-        original_key_index = self._current_api_key_index
-        
-        for attempt in range(retry):
-            try:
-                # 添加随机延迟，避免请求过于频繁
-                random_delay = random.uniform(0.5, 1.5)  # 0.5-1.5秒随机延迟
-                await asyncio.sleep(random_delay)
-                
-                # 每次请求都使用当前的 API_KEY
-                url = (
-                    "https://api.steampowered.com/ISteamUser/GetPlayerSummaries/v2/"
-                    f"?key={self.API_KEY}&steamids={steam_id}"
-                )
-                
-                async with httpx.AsyncClient(timeout=15) as client:
-                    resp = await client.get(url)
-                    
-                    # 针对 403 错误，切换 API Key
-                    if resp.status_code == 403:
-                        logger.warning(f"拉取 Steam 状态失败: HTTP 403，尝试切换 API Key (SteamID: {steam_id}, 第{attempt + 1}次重试)")
-                        next_key = self._get_next_api_key()
-                        if next_key and self._current_api_key_index != original_key_index:
-                            self.API_KEY = next_key
-                            await asyncio.sleep(delay)
-                            delay *= 2
-                            continue
-                        else:
-                            # 所有 API Key 都已尝试，或者只有一个 API Key
-                            raise Exception(f"HTTP {resp.status_code} (所有 API Key 都已尝试)")
-                    
-                    if resp.status_code != 200:
-                        raise Exception(f"HTTP {resp.status_code}")
-                        
-                    try:
-                        data = resp.json()
-                    except Exception as je:
-                        raise Exception(f"JSON解析失败: {je}")
-                    
-                    if not data.get('response') or not data['response'].get('players') or not data['response'][
-                        'players']:
-                        raise Exception("响应中无玩家数据")
-                        
-                    player = data['response'].get('players')[0]
-                    # 返回更多字段，包括头像
-                    return {
-                        'name': player.get('personaname'),
-                        'gameid': player.get('gameid'),
-                        'lastlogoff': player.get('lastlogoff'),
-                        'gameextrainfo': player.get('gameextrainfo'),
-                        'personastate': player.get('personastate', 0),
-                        'avatarfull': player.get('avatarfull'),
-                        'avatar': player.get('avatar')
-                    }
-            except httpx.ConnectTimeout:
-                logger.warning(f"拉取 Steam 状态失败: 连接超时 (SteamID: {steam_id}, 第{attempt + 1}次重试)")
-            except httpx.ReadTimeout:
-                logger.warning(f"拉取 Steam 状态失败: 读取超时 (SteamID: {steam_id}, 第{attempt + 1}次重试)")
-            except httpx.RequestError as e:
-                logger.warning(f"拉取 Steam 状态失败: 请求错误 {e} (SteamID: {steam_id}, 第{attempt + 1}次重试)")
-            except Exception as e:
-                logger.warning(f"拉取 Steam 状态失败: {e} (SteamID: {steam_id}, 第{attempt + 1}次重试)")
+        statuses = await self._steam_api.fetch_player_summaries(steam_ids, retry_times=retry)
+        self.API_KEY = self._steam_api.current_key
+        self._current_api_key_index = self._steam_api.current_key_index
+        if steam_ids and not statuses:
+            logger.warning(
+                f"[SteamAPI] 批量状态查询返回空结果：requested={len(steam_ids)}, "
+                f"api_key_index={self._steam_api.current_key_index}。"
+                "可能原因包括 API Key 无效、持续超时、限流或 SteamID 无有效数据。"
+            )
+        return statuses
 
-            if attempt < retry - 1:
-                # 增加随机因子，避免所有请求同时重试
-                jitter = random.uniform(0.5, 1.5)
-                await asyncio.sleep(delay * jitter)
-                delay *= 2
-
-        logger.error(f"SteamID {steam_id} 状态获取失败，已重试{retry}次")
-        return None
+    async def fetch_player_status(self, steam_id, retry=None):
+        """拉取单个玩家状态的兼容包装。"""
+        statuses = await self.fetch_player_statuses([steam_id], retry=retry)
+        return statuses.get(str(steam_id))
 
     async def get_chinese_game_name(self, gameid, fallback_name=None):
         '''
@@ -938,6 +917,9 @@ class SteamStatusMonitorV2(Star):
         if isinstance(steam_api_key, str):
             steam_api_key = [x.strip() for x in steam_api_key.split(',') if x.strip()]
         self.steam_api_keys = steam_api_key
+        if hasattr(self, '_steam_api'):
+            self._steam_api.api_keys = list(self.steam_api_keys)
+            self._steam_api.current_key_index = 0
         # 更新当前使用的 API Key
         self.API_KEY = self.steam_api_keys[0] if self.steam_api_keys else ''
         # 重置 API Key 索引
@@ -1251,7 +1233,13 @@ class SteamStatusMonitorV2(Star):
             if sid in group_pending:
                 group_pending[sid].pop(gameid, None)
 
-    async def check_status_change(self, group_id, single_sid=None, status_override=None, poll_level=None):
+    async def check_status_change(
+            self,
+            group_id,
+            single_sid=None,
+            status_override=_STATUS_OVERRIDE_UNSET,
+            poll_level=None,
+    ):
         '''轮询检测玩家状态变更并推送通知（分群，支持单个sid）
         返回精简日志字符串，不直接打印日志'''
         now = int(time.time())
@@ -1265,7 +1253,11 @@ class SteamStatusMonitorV2(Star):
         notify_session = getattr(self, 'notify_sessions', {}).get(group_id, None)
         msg_lines = []
         for sid in steam_ids:
-            status = status_override if status_override and sid == single_sid else await self.fetch_player_status(sid)
+            status = (
+                status_override
+                if status_override is not _STATUS_OVERRIDE_UNSET and sid == single_sid
+                else await self.fetch_player_status(sid)
+            )
             if not status:
                 continue
             prev = last_states.get(sid)
@@ -1316,7 +1308,9 @@ class SteamStatusMonitorV2(Star):
                     poll_task = self.achievement_poll_tasks.pop(key, None)
                     if poll_task:
                         poll_task.cancel()
-                    asyncio.create_task(self.achievement_delayed_final_check(group_id, sid, prev_gameid, player_name, game_name))
+                    self._background_tasks.add(asyncio.create_task(
+                        self.achievement_delayed_final_check(group_id, sid, prev_gameid, player_name, game_name)
+                    ))
                 except Exception as e:
                     logger.error(f"结算成就时异常: {e}")
                 # 启动延迟任务
@@ -1328,7 +1322,9 @@ class SteamStatusMonitorV2(Star):
                 old_task = self._pending_quit_tasks[sid].get(prev_gameid)
                 if old_task:
                     old_task.cancel()
-                task = asyncio.create_task(self._delayed_quit_check(group_id, sid, prev_gameid))
+                task = self._background_tasks.add(
+                    asyncio.create_task(self._delayed_quit_check(group_id, sid, prev_gameid))
+                )
                 self._pending_quit_tasks[sid][prev_gameid] = task
                 # 不移除 start_play_times[sid][prev_gameid]，保证时长累计
                 if sid not in last_quit_times:
@@ -1411,8 +1407,9 @@ class SteamStatusMonitorV2(Star):
                     total_count = len(details) if details else 0
                     logger.info(
                         f"[成就初始化] {name} 已成功获取成就列表 {unlocked_count}/{total_count} 游戏名：{zh_game_name}")
-                    poll_task = asyncio.create_task(
-                        self.achievement_periodic_check(group_id, sid, current_gameid, player_name, game_name))
+                    poll_task = self._background_tasks.add(asyncio.create_task(
+                        self.achievement_periodic_check(group_id, sid, current_gameid, player_name, game_name)
+                    ))
                     self.achievement_poll_tasks[key] = poll_task
                 except Exception as e:
                     logger.error(f"启动成就监控任务异常: {e}")
